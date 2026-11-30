@@ -1,0 +1,158 @@
+name: Build JuanWang-R kernel (TB-J607F)
+
+# 用法：fork 仓库 → 把这个文件放到 .github/workflows/ → Actions 里点 Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '内核分支：baseline=4.19.254（与 ROM 一致，默认） / twelve=4.19.259 / kernel-next=4.19.261 / eleven=4.19.157'
+        required: true
+        default: 'baseline'
+      sig:
+        description: '模块签名策略：off=允许未签名模块（推荐） / on=保持原样'
+        required: true
+        default: 'off'
+        type: choice
+        options: [off, on]
+      modversions:
+        description: 'MODVERSIONS：off=任意模块（vermagic 对上即可） / on=只认同树编的模块'
+        required: true
+        default: 'on'
+        type: choice
+        options: [on, off]
+      config_file:
+        description: '仓库根目录下的配置文件路径'
+        required: true
+        default: 'juanwang.config'
+
+jobs:
+  build:
+    # 4.19 老内核对新 clang 兼容性差，自带 clang 13；runner 用 22.04（20.04 已下线）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/kernel_lenovo_J607Z
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+          path: kernel
+
+      - name: Checkout config file (fork default branch)
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/kernel_lenovo_J607Z
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          path: cfg
+          sparse-checkout: ${{ inputs.config_file }}
+          sparse-checkout-cone-mode: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev \
+            build-essential zip unzip curl git rsync \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi cpio python3
+
+      - name: Fetch clang 13 (AOSP prebuilt, 与 ROM 的 Proton clang 13 对齐)
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE
+          URLS=(
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz"
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-12.1.0_r27/clang-r416183b.tar.gz"
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r416183b.tar.gz"
+          )
+          ok=0
+          for u in "${URLS[@]}"; do
+            echo "try: $u"
+            if curl -fL --retry 2 --connect-timeout 30 "$u" -o clang.tar.gz; then ok=1; break; fi
+          done
+          if [ "$ok" = "1" ]; then
+            mkdir -p clang && tar -xzf clang.tar.gz -C clang
+            ./clang/bin/clang --version
+          else
+            echo "::warning::AOSP clang 下载失败，回退到系统 clang"
+            sudo apt-get install -y -qq clang llvm lld
+            mkdir -p clang/bin
+            ln -sf "$(which clang)" clang/bin/clang
+            clang --version
+          fi
+
+      - name: Prepare .config
+        run: |
+          set -e
+          cd kernel
+          CFG="$GITHUB_WORKSPACE/${{ inputs.config_file }}"
+          [ -f "$CFG" ] || CFG="$GITHUB_WORKSPACE/cfg/${{ inputs.config_file }}"
+          [ -f "$CFG" ] || CFG="$GITHUB_WORKSPACE/kernel/${{ inputs.config_file }}"
+          echo "use config: $CFG"
+          cp "$CFG" .config
+          # ---- 关键开关 ----
+          if [ "${{ inputs.sig }}" = "off" ]; then
+            scripts/config --file .config -d MODULE_SIG_FORCE
+            scripts/config --file .config -e MODULE_SIG
+            scripts/config --file .config -e MODULE_SIG_ALL
+          fi
+          if [ "${{ inputs.modversions }}" = "off" ]; then
+            scripts/config --file .config -d MODVERSIONS
+          fi
+          scripts/config --file .config -d DEBUG_INFO       # 省内存/省时间，不影响 vermagic
+          scripts/config --file .config -d DEBUG_INFO_DWARF4
+          make ARCH=arm64 olddefconfig
+          echo "==== kernelversion ===="
+          make ARCH=arm64 kernelversion
+          echo "==== 关键选项复核 ===="
+          grep -E 'CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_MODULES=|CONFIG_LOCALVERSION|CONFIG_PREEMPT=' .config || true
+
+      - name: Build Image
+        run: |
+          set -o pipefail
+          cd kernel
+          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
+          make -j"$(nproc)" ARCH=arm64 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump STRIP=llvm-strip READELF=llvm-readelf \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image 2>&1 | tee build.log | tail -n 60
+
+      - name: Verify output
+        run: |
+          cd kernel
+          ls -lh arch/arm64/boot/Image vmlinux System.map || true
+          file arch/arm64/boot/Image || true
+          python3 - <<'EOF'
+          import re
+          d = open('arch/arm64/boot/Image','rb').read()
+          print('Image size:', len(d))
+          print('arm64 magic ok:', d[56:60] == b'ARM\x64')
+          m = re.search(rb'Linux version ([^\x00\n]{0,120})', d)
+          print('version:', m.group(1).decode(errors='replace') if m else 'NOT FOUND')
+          for m in re.finditer(rb'[0-9]+\.[0-9]+\.[0-9]+[^\x00]{0,60}SMP[^\x00]{0,60}', d):
+              print('vermagic:', m.group().decode(errors='replace'))
+          print('IKCFG present:', d.find(b'IKCFG_ST') >= 0)
+          EOF
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: juanwang-kernel-${{ inputs.branch }}-sig${{ inputs.sig }}-mv${{ inputs.modversions }}
+          path: |
+            kernel/arch/arm64/boot/Image
+            kernel/.config
+            kernel/System.map
+            kernel/build.log
+            kernel/vmlinux
+          retention-days: 14
