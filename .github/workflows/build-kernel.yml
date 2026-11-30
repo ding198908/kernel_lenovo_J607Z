@@ -115,12 +115,22 @@ jobs:
           echo "==== 关键选项复核 ===="
           grep -E 'CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_MODULES=|CONFIG_LOCALVERSION|CONFIG_PREEMPT=' .config || true
 
+      - name: Collect trace include paths
+        run: |
+          cd kernel
+          {
+            find . -name '*_trace.h' -printf '-I%h\n'
+            find techpack/camera/drivers -type d -printf '-I%p\n'
+          } | sort -u > "$GITHUB_WORKSPACE/kcflags.txt"
+          echo "include dirs: $(wc -l < "$GITHUB_WORKSPACE/kcflags.txt")"
+
       - name: Build Image
         run: |
           set -o pipefail
           cd kernel
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          make -j"$(nproc)" ARCH=arm64 \
+          KCFLAGS="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/kcflags.txt")"
+          make -j"$(nproc)" ARCH=arm64 KCFLAGS="$KCFLAGS" \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
             OBJDUMP=llvm-objdump STRIP=llvm-strip READELF=llvm-readelf \
             LLVM_IAS=1 \
