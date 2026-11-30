@@ -128,6 +128,16 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             Image 2>&1 | tee build.log | tail -n 60
 
+      - name: Collect build errors
+        if: failure()
+        run: |
+          cd kernel
+          [ -f build.log ] || exit 0
+          echo "==== error lines ===="
+          grep -nE "error:|Error [0-9]+|fatal" build.log | tail -n 120 || true
+          echo "==== last 40 lines of build.log ===="
+          tail -n 40 build.log
+
       - name: Verify output
         run: |
           cd kernel
@@ -146,6 +156,7 @@ jobs:
           EOF
 
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: juanwang-kernel-${{ inputs.branch }}-sig${{ inputs.sig }}-mv${{ inputs.modversions }}
