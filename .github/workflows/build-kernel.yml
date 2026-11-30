@@ -13,13 +13,13 @@ on:
         required: true
         default: 'off'
         type: choice
-        options: [off, on]
+        options: ["off", "on"]
       modversions:
         description: 'MODVERSIONS：off=任意模块（vermagic 对上即可） / on=只认同树编的模块'
         required: true
         default: 'on'
         type: choice
-        options: [on, off]
+        options: ["on", "off"]
       config_file:
         description: '仓库根目录下的配置文件路径'
         required: true
